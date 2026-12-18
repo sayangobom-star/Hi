@@ -1,0 +1,128 @@
+
+name: Build Hexon Tools Pro v1.3.1 APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Unzip Hexon Tools Pro Project
+        run: |
+          set -e
+          ZIP="HexonToolsPro-v1_3_1-klyro.zip"
+
+          if [ ! -f "$ZIP" ]; then
+            echo "::error::Project ZIP not found: $ZIP"
+            echo "Available ZIP files:"
+            find . -maxdepth 2 -name '*.zip'
+            exit 1
+          fi
+
+          echo "Memakai zip: $ZIP"
+          unzip -q "$ZIP" -d project
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build Debug APK
+        id: build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+
+          SETTINGS=$(find project -type f \( \
+            -name settings.gradle \
+            -o -name settings.gradle.kts \
+          \) | head -n 1)
+
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::Gradle project not found in ZIP!"
+            find project -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS")
+          echo "Project directory: $PROJECT_DIR"
+
+          cd "$PROJECT_DIR"
+
+          gradle --no-daemon --max-workers=1 --console=plain --info \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+          BUILD_STATUS=${PIPESTATUS[0]}
+          echo "build_status=$BUILD_STATUS" >> "$GITHUB_OUTPUT"
+          exit "$BUILD_STATUS"
+
+      - name: Show Build Diagnostics
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Build diagnostics"
+            echo '```text'
+            if [ -f build.log ]; then
+              grep -E '(^e: |^w: |error:|What went wrong:|Compilation error|Could not |Execution failed)' build.log | tail -100 || tail -100 build.log
+            else
+              echo "build.log was not created"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Full Build Log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: HexonToolsPro-build-log
+          path: build.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Rename APK
+        if: steps.build.outputs.build_status == '0'
+        shell: bash
+        run: |
+          set -e
+
+          mkdir -p "$GITHUB_WORKSPACE/out"
+
+          APK=$(find project -type f \
+            -path '*/app/build/outputs/apk/debug/*.apk' \
+            -print -quit)
+
+          if [ -z "$APK" ]; then
+            echo "::error::APK file not found!"
+            exit 1
+          fi
+
+          cp "$APK" "$GITHUB_WORKSPACE/out/Hexon Tools Pro v1.3.1.apk"
+
+      - name: Upload Hexon Tools Pro APK
+        if: steps.build.outputs.build_status == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: HexonToolsPro-v1_3_1-debug
+          path: out/Hexon Tools Pro v1.3.1.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Fail Job If Build Failed
+        if: steps.build.outputs.build_status != '0'
+        run: exit 1
