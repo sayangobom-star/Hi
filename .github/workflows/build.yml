@@ -16,7 +16,7 @@ on:
   pull_request:
 
 concurrency:
-  group: build-${{ github.ref }}
+  group: build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -40,56 +40,93 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
+      # Do not use android-actions/setup-android here:
+      # current SDK command-line tools no longer provide the old "tools" package.
       - name: Install Android SDK components
+        shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install \
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -path '*/bin/sdkmanager' 2>/dev/null | sort -V | tail -n 1)"
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $SDK_ROOT/cmdline-tools"
+            find "$SDK_ROOT" -maxdepth 4 -type f -name sdkmanager 2>/dev/null || true
+            exit 1
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --install \
             "platforms;android-36" \
             "build-tools;36.0.0" \
             "ndk;27.1.12297006" \
             "cmake;3.22.1"
 
-      # ZIP proyek kamu berisi folder klyro-main/ di bagian terluar.
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+      # Locate gradlew in the repository first. If the project is packaged
+      # in the uploaded project ZIP, extract it and locate gradlew there.
       - name: Locate project
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP_FILE="$GITHUB_WORKSPACE/klyro-bianx-dashboard-landscape.zip"
-          EXTRACT_DIR="$RUNNER_TEMP/klyro-project"
-
-          if [ ! -f "$ZIP_FILE" ]; then
-            echo "::error::File klyro-bianx-dashboard-landscape.zip tidak ditemukan di root repository."
-            echo "File yang tersedia:"
-            ls -la "$GITHUB_WORKSPACE"
-            exit 1
-          fi
-
+          WORKSPACE="$GITHUB_WORKSPACE"
+          EXTRACT_DIR="$RUNNER_TEMP/project-unzipped"
           mkdir -p "$EXTRACT_DIR"
-          unzip -oq "$ZIP_FILE" -d "$EXTRACT_DIR"
 
-          PROJECT_DIR="$EXTRACT_DIR/klyro-main"
-          if [ ! -f "$PROJECT_DIR/gradlew" ]; then
-            echo "::error::gradlew tidak ditemukan di $PROJECT_DIR"
-            find "$EXTRACT_DIR" -maxdepth 5 -type f | head -n 100
+          WRAPPER="$(find "$WORKSPACE" -type f -name gradlew \
+            -not -path '*/.git/*' \
+            -not -path '*/project-unzipped/*' \
+            -print -quit || true)"
+
+          if [ -z "$WRAPPER" ]; then
+            mapfile -d '' ZIP_FILES < <(
+              find "$WORKSPACE" -type f -name '*.zip' \
+                -not -path '*/.git/*' -print0
+            )
+
+            if [ "${#ZIP_FILES[@]}" -eq 0 ]; then
+              echo "::error::No gradlew or project ZIP found in repository."
+              find "$WORKSPACE" -maxdepth 4 -print | head -n 100
+              exit 1
+            fi
+
+            for ZIP_FILE in "${ZIP_FILES[@]}"; do
+              echo "Extracting project ZIP: $ZIP_FILE"
+              unzip -oq "$ZIP_FILE" -d "$EXTRACT_DIR"
+            done
+
+            WRAPPER="$(find "$EXTRACT_DIR" -type f -name gradlew -print -quit || true)"
+          fi
+
+          if [ -z "$WRAPPER" ]; then
+            echo "::error::gradlew was not found in the repository or extracted ZIP."
+            echo "Repository contents:"
+            find "$WORKSPACE" -maxdepth 4 -print | head -n 100
+            echo "Extracted contents:"
+            find "$EXTRACT_DIR" -maxdepth 5 -print | head -n 100
             exit 1
           fi
+
+          PROJECT_DIR="$(dirname "$WRAPPER")"
 
           if [ ! -f "$PROJECT_DIR/settings.gradle" ] && [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
-            echo "::error::settings.gradle atau settings.gradle.kts tidak ditemukan."
+            echo "::error::settings.gradle or settings.gradle.kts not found in $PROJECT_DIR"
             exit 1
           fi
 
           if [ ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" ]; then
-            echo "::error::gradle-wrapper.jar tidak ditemukan."
+            echo "::error::gradle/wrapper/gradle-wrapper.jar not found in $PROJECT_DIR"
             exit 1
           fi
 
-          chmod +x "$PROJECT_DIR/gradlew"
-          echo "Project ditemukan: $PROJECT_DIR"
+          chmod +x "$WRAPPER"
+          echo "Project found: $PROJECT_DIR"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Gradle
@@ -104,7 +141,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::warning::Secret keystore tidak ada, APK release mungkin tidak ditandatangani."
+            echo "::warning::Keystore secret not configured; release APK may be unsigned."
             exit 0
           fi
 
@@ -115,12 +152,12 @@ jobs:
             echo "keyAlias=$KEY_ALIAS"
             echo "keyPassword=$KEY_PASSWORD"
           } > "$RUNNER_TEMP/signing.properties"
+
           echo "KLYRO_SIGNING=$RUNNER_TEMP/signing.properties" >> "$GITHUB_ENV"
 
       - name: Build APK
-        shell: bash
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          cd "$PROJECT_DIR"
           if [ "$BUILD_TYPE" = "release" ]; then
             ./gradlew --no-daemon --stacktrace assembleRelease
           else
