@@ -53,6 +53,19 @@ jobs:
           "$SDKM" --sdk_root="$SDK_ROOT" --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" "cmake;3.22.1"
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
+      # Cari folder proyek (yang berisi gradlew), jadi repo boleh berisi proyek di root atau di subfolder.
+      - name: Locate project
+        run: |
+          WRAPPER="$(find . -maxdepth 3 -name gradlew -not -path './.git/*' | head -n 1)"
+          if [ -z "$WRAPPER" ]; then
+            echo "::error::File gradlew tidak ditemukan di repo. Pastikan seluruh isi proyek (gradlew, gradle/, app/, settings.gradle.kts) ikut diunggah."
+            find . -maxdepth 2 -not -path './.git/*' | head -n 50
+            exit 1
+          fi
+          DIR="$(dirname "$WRAPPER")"
+          echo "Proyek ditemukan di: $DIR"
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+
       # Cache Gradle + wrapper otomatis (build berikutnya jauh lebih cepat).
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -82,6 +95,7 @@ jobs:
           echo "KLYRO_SIGNING=$RUNNER_TEMP/signing.properties" >> "$GITHUB_ENV"
 
       - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
         run: |
           chmod +x ./gradlew
           if [ "$BUILD_TYPE" = "release" ]; then
@@ -94,7 +108,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Bianx-${{ env.BUILD_TYPE }}-APK
-          path: app/build/outputs/apk/${{ env.BUILD_TYPE }}/*.apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/${{ env.BUILD_TYPE }}/*.apk
           if-no-files-found: error
           retention-days: 14
 
@@ -105,7 +119,7 @@ jobs:
         with:
           name: build-reports
           path: |
-            app/build/reports
-            app/build/outputs/logs
+            ${{ env.PROJECT_DIR }}/app/build/reports
+            ${{ env.PROJECT_DIR }}/app/build/outputs/logs
           if-no-files-found: ignore
           retention-days: 7
