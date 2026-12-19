@@ -15,7 +15,6 @@ on:
       - main
   pull_request:
 
-# Batalkan build lama kalau ada push baru di branch yang sama.
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
@@ -41,38 +40,61 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Runner ubuntu-latest sudah membawa Android SDK, tapi sdkmanager tidak ada di PATH,
-      # jadi dipanggil lewat path lengkap. (android-actions/setup-android sengaja tidak dipakai:
-      # ia gagal memasang paket "tools" yang sudah dihapus.)
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Install Android SDK components
         run: |
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKM="$(ls -d "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
-          echo "Memakai sdkmanager: $SDKM"
-          yes | "$SDKM" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
-          "$SDKM" --sdk_root="$SDK_ROOT" --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" "cmake;3.22.1"
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;27.1.12297006" \
+            "cmake;3.22.1"
 
-      # Cari folder proyek (yang berisi gradlew), jadi repo boleh berisi proyek di root atau di subfolder.
+      # ZIP proyek kamu berisi folder klyro-main/ di bagian terluar.
       - name: Locate project
+        shell: bash
         run: |
-          WRAPPER="$(find . -maxdepth 3 -name gradlew -not -path './.git/*' | head -n 1)"
-          if [ -z "$WRAPPER" ]; then
-            echo "::error::File gradlew tidak ditemukan di repo. Pastikan seluruh isi proyek (gradlew, gradle/, app/, settings.gradle.kts) ikut diunggah."
-            find . -maxdepth 2 -not -path './.git/*' | head -n 50
+          set -euo pipefail
+
+          ZIP_FILE="$GITHUB_WORKSPACE/klyro-bianx-dashboard-landscape.zip"
+          EXTRACT_DIR="$RUNNER_TEMP/klyro-project"
+
+          if [ ! -f "$ZIP_FILE" ]; then
+            echo "::error::File klyro-bianx-dashboard-landscape.zip tidak ditemukan di root repository."
+            echo "File yang tersedia:"
+            ls -la "$GITHUB_WORKSPACE"
             exit 1
           fi
-          DIR="$(dirname "$WRAPPER")"
-          echo "Proyek ditemukan di: $DIR"
-          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
 
-      # Cache Gradle + wrapper otomatis (build berikutnya jauh lebih cepat).
+          mkdir -p "$EXTRACT_DIR"
+          unzip -oq "$ZIP_FILE" -d "$EXTRACT_DIR"
+
+          PROJECT_DIR="$EXTRACT_DIR/klyro-main"
+          if [ ! -f "$PROJECT_DIR/gradlew" ]; then
+            echo "::error::gradlew tidak ditemukan di $PROJECT_DIR"
+            find "$EXTRACT_DIR" -maxdepth 5 -type f | head -n 100
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/settings.gradle" ] && [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
+            echo "::error::settings.gradle atau settings.gradle.kts tidak ditemukan."
+            exit 1
+          fi
+
+          if [ ! -f "$PROJECT_DIR/gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "::error::gradle-wrapper.jar tidak ditemukan."
+            exit 1
+          fi
+
+          chmod +x "$PROJECT_DIR/gradlew"
+          echo "Project ditemukan: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      # Hanya untuk build release. Isi 4 secret ini di Settings > Secrets and variables > Actions:
-      # KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD.
-      # Tanpa secret, APK release tetap dibuat tapi tidak ditandatangani.
       - name: Prepare release signing
         if: env.BUILD_TYPE == 'release'
         env:
@@ -82,10 +104,11 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::warning::Secret keystore tidak ada, APK release tidak ditandatangani."
+            echo "::warning::Secret keystore tidak ada, APK release mungkin tidak ditandatangani."
             exit 0
           fi
-          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+          echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
           {
             echo "storeFile=$RUNNER_TEMP/release.jks"
             echo "storePassword=$KEYSTORE_PASSWORD"
@@ -95,9 +118,9 @@ jobs:
           echo "KLYRO_SIGNING=$RUNNER_TEMP/signing.properties" >> "$GITHUB_ENV"
 
       - name: Build APK
-        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
-          chmod +x ./gradlew
+          cd "$PROJECT_DIR"
           if [ "$BUILD_TYPE" = "release" ]; then
             ./gradlew --no-daemon --stacktrace assembleRelease
           else
@@ -107,12 +130,11 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Bianx-${{ env.BUILD_TYPE }}-APK
+          name: Klyro-Bianx-${{ env.BUILD_TYPE }}-APK
           path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/${{ env.BUILD_TYPE }}/*.apk
           if-no-files-found: error
           retention-days: 14
 
-      # Kalau build gagal, laporan error ikut diunggah untuk dibaca.
       - name: Upload build reports (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
