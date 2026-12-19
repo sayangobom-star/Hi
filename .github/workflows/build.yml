@@ -41,12 +41,17 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      # Runner ubuntu-latest sudah membawa Android SDK (ANDROID_HOME), jadi tidak perlu action tambahan.
-      # (android-actions/setup-android gagal karena mencoba memasang paket "tools" yang sudah dihapus.)
+      # Runner ubuntu-latest sudah membawa Android SDK, tapi sdkmanager tidak ada di PATH,
+      # jadi dipanggil lewat path lengkap. (android-actions/setup-android sengaja tidak dipakai:
+      # ia gagal memasang paket "tools" yang sudah dihapus.)
       - name: Install Android SDK components
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" "cmake;3.22.1"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKM="$(ls -d "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
+          echo "Memakai sdkmanager: $SDKM"
+          yes | "$SDKM" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          "$SDKM" --sdk_root="$SDK_ROOT" --install "platforms;android-36" "build-tools;36.0.0" "ndk;27.1.12297006" "cmake;3.22.1"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
 
       # Cache Gradle + wrapper otomatis (build berikutnya jauh lebih cepat).
       - name: Set up Gradle
